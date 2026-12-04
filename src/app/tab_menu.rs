@@ -142,9 +142,10 @@ impl TerminalApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(tab) = self.tabs.iter().find(|tab| tab.id == id) else {
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
             return false;
         };
+        let tab = &self.tabs[index];
         let Some(terminal) = &tab.terminal else {
             return false;
         };
@@ -155,11 +156,12 @@ impl TerminalApp {
             tab.custom_title.clone(),
             tab.color,
         );
-        self.add_terminal(profile, Some(cwd), window, cx);
-        let tab = self.tabs.last_mut().unwrap();
+        let duplicate_index = index + 1;
+        self.create_terminal(duplicate_index, profile, Some(cwd), window, cx);
+        let tab = &mut self.tabs[duplicate_index];
         tab.custom_title = title;
         tab.color = color;
-        self.update_window_title(window, cx);
+        self.activate(duplicate_index, window, cx);
         self.persist(window, cx);
         true
     }
@@ -556,9 +558,16 @@ mod tests {
         });
         window
             .update(cx, |app, window, cx| {
-                app.create_terminal(profile.clone(), Some(dir.clone()), window, cx);
-                app.create_terminal(profile, Some(dir.clone()), window, cx);
+                app.create_terminal(
+                    app.tabs.len(),
+                    profile.clone(),
+                    Some(dir.clone()),
+                    window,
+                    cx,
+                );
+                app.create_terminal(app.tabs.len(), profile, Some(dir.clone()), window, cx);
                 let id = app.tabs[1].id;
+                let right_id = app.tabs[2].id;
                 app.tabs[1].custom_title = Some("대상 🙂".into());
                 app.show_tab_menu(id, point(px(100.), px(18.)), window, cx);
                 app.run_tab_action(TabAction::Color, window, cx);
@@ -567,8 +576,13 @@ mod tests {
                     SavedSession::load(&dir).unwrap().tabs[1].color,
                     Some(0xe74856)
                 );
-                assert!(app.duplicate_tab(id, window, cx));
-                let duplicate = app.tabs.last().unwrap();
+                app.show_tab_menu(id, point(px(100.), px(18.)), window, cx);
+                app.run_tab_action(TabAction::Duplicate, window, cx);
+                assert_eq!(app.tabs.len(), 4);
+                assert_eq!(app.tabs[1].id, id);
+                assert_eq!(app.tabs[3].id, right_id);
+                assert_eq!(app.active, 2);
+                let duplicate = &app.tabs[2];
                 assert_eq!(duplicate.custom_title.as_deref(), Some("대상 🙂"));
                 assert_eq!(duplicate.color, Some(0xe74856));
                 assert_eq!(

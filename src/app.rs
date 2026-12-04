@@ -291,7 +291,7 @@ impl TerminalApp {
                     if index <= active {
                         restored_active = this.tabs.len();
                     }
-                    this.create_terminal(profile, Some(tab.cwd), window, cx);
+                    this.create_terminal(this.tabs.len(), profile, Some(tab.cwd), window, cx);
                     this.tabs.last_mut().unwrap().custom_title = tab.custom_title;
                     this.tabs.last_mut().unwrap().color =
                         tab.color.filter(|color| *color <= 0xffffff);
@@ -399,11 +399,13 @@ impl TerminalApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.create_terminal(profile, cwd, window, cx);
-        self.activate(self.tabs.len() - 1, window, cx);
+        let index = self.tabs.len();
+        self.create_terminal(index, profile, cwd, window, cx);
+        self.activate(index, window, cx);
     }
     fn create_terminal(
         &mut self,
+        index: usize,
         profile: Profile,
         cwd: Option<PathBuf>,
         window: &mut Window,
@@ -414,13 +416,16 @@ impl TerminalApp {
         let terminal =
             cx.new(|cx| TerminalView::new(profile, cwd, self.settings.clone(), window, cx));
         let subscription = self.subscribe_terminal(id, &terminal, window, cx);
-        self.tabs.push(Tab {
-            id,
-            custom_title: None,
-            color: None,
-            terminal: Some(terminal),
-            _subscription: Some(subscription),
-        });
+        self.tabs.insert(
+            index,
+            Tab {
+                id,
+                custom_title: None,
+                color: None,
+                terminal: Some(terminal),
+                _subscription: Some(subscription),
+            },
+        );
         self.menu = false;
     }
 
@@ -478,7 +483,7 @@ impl TerminalApp {
                 profile
             })
             .unwrap_or_else(|| self.default_profile());
-        self.create_terminal(profile, None, window, cx);
+        self.create_terminal(self.tabs.len(), profile, None, window, cx);
         let terminal = self.tabs.last().unwrap().terminal.as_ref().unwrap().clone();
         terminal.update(cx, |view, _| view.receive_handoff(incoming));
         self.activate(self.tabs.len() - 1, window, cx);
