@@ -443,19 +443,16 @@ impl TerminalView {
     }
 
     fn input_key(&mut self, key: &Keystroke) -> bool {
-        let win32_key = self
+        let mode = self
             .session
             .as_ref()
-            .filter(|session| session.win32_input_mode())
-            .and_then(|_| keys::Win32Key::from_keystroke(key));
+            .map(|session| *session.terminal.lock().mode())
+            .unwrap_or_default();
+        let win32_key =
+            keys::Win32Key::from_keystroke(key).filter(|_| mode.contains(TermMode::WIN32_INPUT));
         let bytes = if let Some(win32_key) = win32_key {
             Some(win32_key.encode(key.modifiers, true))
         } else {
-            let mode = self
-                .session
-                .as_ref()
-                .map(|s| *s.terminal.lock().mode())
-                .unwrap_or_default();
             keys::encode(key, mode)
         };
         let Some(bytes) = bytes else {
