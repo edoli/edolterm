@@ -7,6 +7,7 @@ use alacritty_terminal::{
 
 #[cfg(feature = "ui-tests")]
 mod file_drop;
+mod codex_paste;
 #[cfg(all(feature = "ui-tests", windows))]
 mod instances;
 #[cfg(all(feature = "ui-tests", windows))]
@@ -46,6 +47,10 @@ pub fn start(
     window: &mut Window,
     cx: &mut App,
 ) {
+    if mode == "codex-paste" {
+        codex_paste::start(root, window, cx);
+        return;
+    }
     #[cfg(feature = "ui-tests")]
     if mode == "readme" {
         readme::start(root, window, cx);

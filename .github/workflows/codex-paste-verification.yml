@@ -1,0 +1,41 @@
+name: Windows Codex paste verification
+on:
+  push:
+    branches: [verify/win32-codex-paste]
+permissions:
+  contents: read
+jobs:
+  paste:
+    runs-on: windows-2022
+    timeout-minutes: 28
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-directories: target/conpty-comparison
+      - name: Locate shader compiler
+        shell: pwsh
+        run: |
+          $fxc = Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/*/x64/fxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $fxc) { throw 'Windows SDK fxc.exe not found' }
+          "GPUI_FXC_PATH=$($fxc.FullName)" >> $env:GITHUB_ENV
+      - name: Install native Codex CLI
+        shell: pwsh
+        run: |
+          $codexDir = Join-Path $env:RUNNER_TEMP 'codex-paste'
+          npm install --prefix $codexDir --no-package-lock --ignore-scripts '@openai/codex@0.177.3-win32-x64'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $codex = Get-ChildItem $codexDir -Recurse -Filter codex.exe | Select-Object -First 1
+          if (-not $codex) { throw 'Codex executable not found' }
+          & $codex.FullName --version
+          "PASTE_CODEX_EXE=$($codex.FullName)" >> $env:GITHUB_ENV
+      - name: Run Windows Rust tests
+        run: cargo test --locked
+      - name: Build edolterm
+        run: cargo build --locked
+      - name: Verify Ctrl+Shift+V in native Codex
+        run: python scripts/codex-paste-probe.py target/debug/edolterm.exe "$env:PASTE_CODEX_EXE"
