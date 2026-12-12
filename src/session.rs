@@ -320,7 +320,11 @@ mod tests {
             tx,
             pending: Arc::new(AtomicBool::new(false)),
         };
-        let mut terminal = Term::new(term_config(&Settings::default()), &GridSize::default(), proxy);
+        let mut terminal = Term::new(
+            term_config(&Settings::default()),
+            &GridSize::default(),
+            proxy,
+        );
         let mut parser: Processor = Processor::new();
         let report = |expected: &[&str]| {
             let replies: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
@@ -335,12 +339,31 @@ mod tests {
         parser.advance(&mut terminal, b"\x1b[?9001$p");
         report(&["\x1b[?9001;2$y"]);
 
+        parser.advance(
+            &mut terminal,
+            b"\x1b[?9001:1h\x1b[?1:1;9001h\x1b[?1;9001:1h",
+        );
+        assert!(
+            !terminal
+                .mode()
+                .intersects(TermMode::WIN32_INPUT | TermMode::APP_CURSOR)
+        );
+        parser.advance(&mut terminal, b"\x1b[?9001:1$p\x1b[?9001;1:1$p");
+        report(&[]);
+
         for byte in b"\x1b[?1;9001h" {
             parser.advance(&mut terminal, &[*byte]);
         }
         assert!(terminal.mode().contains(TermMode::WIN32_INPUT));
         parser.advance(&mut terminal, b"\x1b[?2004h\x1b[?2004$p\x1b[?9001$p");
         report(&["\x1b[?2004;1$y", "\x1b[?9001;1$y"]);
+
+        parser.advance(&mut terminal, b"\x1b[?2004:1;9001l\x1b[?9001:1;2004l");
+        assert!(
+            terminal
+                .mode()
+                .contains(TermMode::WIN32_INPUT | TermMode::BRACKETED_PASTE)
+        );
 
         parser.advance(&mut terminal, b"\x1b[?9001l\x1b[?9001$p");
         assert!(!terminal.mode().contains(TermMode::WIN32_INPUT));
