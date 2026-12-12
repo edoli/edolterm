@@ -26,6 +26,7 @@ pub(super) struct Windows {
     pub dir: PathBuf,
     geometry: SavedSession,
     sequence: u64,
+    pub opening_initial_windows: bool,
     pub preserve_session: bool,
     recent_requests: VecDeque<(String, Result<(), String>)>,
     #[cfg(windows)]
@@ -41,6 +42,7 @@ impl Windows {
             dir,
             geometry,
             sequence: 0,
+            opening_initial_windows: true,
             preserve_session: false,
             recent_requests: VecDeque::new(),
             #[cfg(windows)]
@@ -69,7 +71,14 @@ pub(super) fn open(
     saved: SavedSession,
     error: Option<String>,
     cx: &mut App,
-) -> anyhow::Result<Entity<TerminalApp>> {
+) -> Task<anyhow::Result<Entry>> {
+    #[cfg(windows)]
+    if cx.global::<Windows>().keyboard_hook.is_none() {
+        match platform::keyboard::install() {
+            Ok(hook) => cx.global_mut::<Windows>().keyboard_hook = Some(hook),
+            Err(error) => return Task::ready(Err(error)),
+        }
+    }
     let registry = cx.global::<Windows>();
     let dir = registry.dir.clone();
     let settings = cx.global::<SharedSettings>().0.clone();
@@ -114,9 +123,8 @@ pub(super) fn open(
         app_id: Some(crate::taskbar::APP_ID.into()),
         ..Default::default()
     };
-    let mut created = None;
     platform::trace_startup("window_start");
-    let handle = cx.open_window(options, |window, cx| {
+    let opening = cx.open_window(options, move |window, cx| {
         platform::trace_startup("window_created");
         let root = cx.new(|cx| TerminalApp::new(dir, settings, startup, error, window, cx));
         let weak = root.downgrade();
@@ -124,32 +132,32 @@ pub(super) fn open(
             weak.update(cx, |this, cx| this.should_close(window, cx))
                 .unwrap_or(true)
         });
-        created = Some((root.clone(), native_handle(window)));
         root
-    })?;
-    platform::trace_startup("window_ready");
-    let (root, hwnd) = created.expect("window constructor ran");
-    #[cfg(windows)]
-    if cx.global::<Windows>().keyboard_hook.is_none() {
-        cx.global_mut::<Windows>().keyboard_hook = Some(platform::keyboard::install()?);
-    }
-    let registry = cx.global_mut::<Windows>();
-    registry.sequence = registry.sequence.saturating_add(1);
-    registry.entries.push(Entry {
-        id: handle.window_id().as_u64(),
-        handle,
-        root: root.downgrade(),
-        hwnd,
-        activation: registry.sequence,
     });
-    handle.update(cx, |_, window, _| {
-        restore(hwnd);
-        window.activate_window();
-    })?;
-    Ok(root)
+    cx.spawn(async move |cx| {
+        let handle = opening.await?;
+        platform::trace_startup("window_ready");
+        handle.update(cx, |_, window, cx| {
+            let root = cx.entity().downgrade();
+            let hwnd = native_handle(window);
+            let registry = cx.global_mut::<Windows>();
+            registry.sequence = registry.sequence.saturating_add(1);
+            let entry = Entry {
+                id: handle.window_id().as_u64(),
+                handle,
+                root,
+                hwnd,
+                activation: registry.sequence,
+            };
+            registry.entries.push(entry.clone());
+            restore(hwnd);
+            window.activate_window();
+            entry
+        })
+    })
 }
 
-pub(super) fn open_default(cx: &mut App) -> anyhow::Result<Entity<TerminalApp>> {
+pub(super) fn open_default(cx: &mut App) -> Task<anyhow::Result<Entry>> {
     let mut geometry = cx.global::<Windows>().geometry.clone();
     // New windows use the saved size, but start centered on the current display.
     geometry.x = None;
@@ -157,37 +165,47 @@ pub(super) fn open_default(cx: &mut App) -> anyhow::Result<Entity<TerminalApp>> 
     open(Startup::Default, geometry, None, cx)
 }
 
-pub(super) fn route(
+pub(super) async fn route(
     request: &Request,
     #[cfg(windows)] incoming: Option<crate::handoff::Incoming>,
-    cx: &mut App,
+    cx: &mut AsyncApp,
 ) -> Result<(), String> {
-    if let Some((_, reply)) = cx
-        .global::<Windows>()
-        .recent_requests
-        .iter()
-        .find(|(id, _)| id == &request.id)
-    {
-        return reply.clone();
+    if let Some(reply) = cx.update(|cx| {
+        cx.global::<Windows>()
+            .recent_requests
+            .iter()
+            .find(|(id, _)| id == &request.id)
+            .map(|(_, reply)| reply.clone())
+    }) {
+        return reply;
     }
-    #[cfg(windows)]
-    let result = route_inner(request, incoming, cx);
-    #[cfg(not(windows))]
-    let result = route_inner(request, cx);
-    let registry = cx.global_mut::<Windows>();
-    registry
-        .recent_requests
-        .push_back((request.id.clone(), result.clone()));
-    while registry.recent_requests.len() > 128 {
-        registry.recent_requests.pop_front();
-    }
+    let opening = cx.update(|cx| {
+        route_inner(
+            request,
+            #[cfg(windows)]
+            incoming,
+            cx,
+        )
+    });
+    let result = match opening {
+        Ok(Some(opening)) => opening.await.map(|_| ()).map_err(|error| error.to_string()),
+        Ok(None) => Ok(()),
+        Err(error) => Err(error),
+    };
+    cx.update(|cx| {
+        let recent = &mut cx.global_mut::<Windows>().recent_requests;
+        recent.push_back((request.id.clone(), result.clone()));
+        if recent.len() > 128 {
+            recent.pop_front();
+        }
+    });
     result
 }
 fn route_inner(
     request: &Request,
     #[cfg(windows)] incoming: Option<crate::handoff::Incoming>,
     cx: &mut App,
-) -> Result<(), String> {
+) -> Result<Option<Task<anyhow::Result<Entry>>>, String> {
     request.validate()?;
     #[cfg(windows)]
     if request.handoff.is_some() != incoming.is_some() {
@@ -256,16 +274,16 @@ fn route_inner(
         };
         #[cfg(windows)]
         let startup = incoming.map(Startup::Handoff).unwrap_or(startup);
-        open(startup, geometry, None, cx).map_err(|error| error.to_string())?;
+        return Ok(Some(open(startup, geometry, None, cx)));
     }
-    Ok(())
+    Ok(None)
 }
 
 pub(super) fn save_session(current: SavedSession, current_id: u64, cx: &App) -> anyhow::Result<()> {
     let Some(registry) = cx.try_global::<Windows>() else {
         return current.save(&crate::config::directory());
     };
-    if registry.preserve_session {
+    if registry.preserve_session || registry.opening_initial_windows {
         return Ok(());
     }
     let mut snapshots = Vec::new();

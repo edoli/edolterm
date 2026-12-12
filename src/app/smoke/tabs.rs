@@ -632,7 +632,7 @@ pub(super) async fn transfer(
 
     let mut drag = begin(&origin, index, cx)?;
     let outside = screen(&origin, 100., 180., cx)?;
-    cx.update(|cx| drag.advance(outside, cx))?;
+    drag.advance(outside, cx).await?;
     let detached = drag.current();
     anyhow::ensure!(
         detached.id != origin.id,
@@ -676,34 +676,28 @@ pub(super) async fn transfer(
     );
 
     // Force a local ID collision and merge into a real second tab strip.
-    let target = cx.update(|cx| -> anyhow::Result<_> {
-        let geometry = root.read(cx).snapshot(root.read(cx).last_bounds, cx);
-        let target = windows::open(Startup::Empty, geometry, None, cx)?;
-        let entry = cx
-            .global::<windows::Windows>()
-            .entries
-            .iter()
-            .find(|entry| entry.root.upgrade().as_ref() == Some(&target))
-            .unwrap()
-            .clone();
-        entry.handle.update(cx, |app, window, cx| {
-            app.next_id = original_id;
-            app.add_terminal(
-                Profile::new(
-                    "drag-target",
-                    "Existing tab",
-                    "__edolterm_preview_missing_shell__",
-                    &[],
-                ),
-                None,
-                window,
-                cx,
-            );
-        })?;
-        Ok(entry)
+    let target = cx
+        .update(|cx| {
+            let geometry = root.read(cx).snapshot(root.read(cx).last_bounds, cx);
+            windows::open(Startup::Empty, geometry, None, cx)
+        })
+        .await?;
+    target.handle.update(cx, |app, window, cx| {
+        app.next_id = original_id;
+        app.add_terminal(
+            Profile::new(
+                "drag-target",
+                "Existing tab",
+                "__edolterm_preview_missing_shell__",
+                &[],
+            ),
+            None,
+            window,
+            cx,
+        );
     })?;
     let target_pointer = screen(&target, 80., 18., cx)?;
-    cx.update(|cx| drag.advance(target_pointer, cx))?;
+    drag.advance(target_pointer, cx).await?;
     anyhow::ensure!(
         drag.current().id == target.id,
         "hovering another strip did not merge"
@@ -754,7 +748,7 @@ pub(super) async fn transfer(
 
     // Leave the target again, reusing the detached window, then cancel across windows.
     let outside = screen(&target, 100., 180., cx)?;
-    cx.update(|cx| drag.advance(outside, cx))?;
+    drag.advance(outside, cx).await?;
     anyhow::ensure!(
         drag.current().id == detached.id,
         "re-detach did not reuse the floating window"
@@ -769,7 +763,7 @@ pub(super) async fn transfer(
     // must close without killing the live session or showing a close prompt.
     let mut drag = begin(&origin, index, cx)?;
     let outside = screen(&origin, 100., 180., cx)?;
-    cx.update(|cx| drag.advance(outside, cx))?;
+    drag.advance(outside, cx).await?;
     let single = drag.current();
     cx.update(|cx| tab_transfer::finish_test(drag, false, cx));
     cx.background_executor()
@@ -793,7 +787,7 @@ pub(super) async fn transfer(
         .handle
         .update(cx, |_, window, _| window.activate_window())?;
     let back = screen(&origin, 80., 18., cx)?;
-    cx.update(|cx| drag.advance(back, cx))?;
+    drag.advance(back, cx).await?;
     anyhow::ensure!(
         drag.current().id == origin.id,
         "single tab did not merge back"
@@ -886,7 +880,7 @@ pub(super) async fn transfer(
         })?;
     let mut drag = begin(&origin, settings_index, cx)?;
     let outside = screen(&origin, 100., 180., cx)?;
-    cx.update(|cx| drag.advance(outside, cx))?;
+    drag.advance(outside, cx).await?;
     drag.current()
         .handle
         .update(cx, |app, _, cx| -> anyhow::Result<()> {

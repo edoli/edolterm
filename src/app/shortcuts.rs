@@ -35,9 +35,16 @@ impl TerminalApp {
                 }
             }
             Action::NewWindow => {
-                if let Err(error) = windows::open_default(cx) {
-                    self.status = Some(error.to_string());
-                }
+                let opening = windows::open_default(cx);
+                cx.spawn(async move |app, cx| {
+                    if let Err(error) = opening.await {
+                        let _ = app.update(cx, |app, cx| {
+                            app.status = Some(error.to_string());
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
             }
             Action::CloseTab => {
                 if let Some(tab) = self.tabs.get(self.active) {

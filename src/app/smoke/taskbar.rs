@@ -64,29 +64,28 @@ pub(super) async fn verify(probe: Probe, cx: &mut AsyncApp) -> Result<()> {
     wait(&probe, cx).await?;
     // Failed shell creation must also release the gate, instead of leaving
     // the Jump List stale forever. This window uses an intentionally missing exe.
-    let failed = cx.update(|cx| {
-        windows::open(
-            Startup::Launch {
-                profile: Some(Profile::new(
-                    "broken",
-                    "Missing shell",
-                    "__edolterm_missing_shell__.exe",
-                    &[],
-                )),
-                directory: None,
-            },
-            SavedSession::default(),
-            None,
-            cx,
-        )
-    })?;
-    let entry = cx.update(|cx| {
-        cx.global::<windows::Windows>()
-            .entries
-            .last()
-            .unwrap()
-            .clone()
-    });
+    let entry = cx
+        .update(|cx| {
+            windows::open(
+                Startup::Launch {
+                    profile: Some(Profile::new(
+                        "broken",
+                        "Missing shell",
+                        "__edolterm_missing_shell__.exe",
+                        &[],
+                    )),
+                    directory: None,
+                },
+                SavedSession::default(),
+                None,
+                cx,
+            )
+        })
+        .await?;
+    let failed = entry
+        .root
+        .upgrade()
+        .ok_or_else(|| anyhow::anyhow!("test window closed"))?;
     let failed_probe = AnyWindowHandle::from(entry.handle)
         .update(cx, |_, window, cx| self::probe(&failed, window, cx))?;
     let result = wait(&failed_probe, cx).await;

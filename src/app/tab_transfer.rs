@@ -17,7 +17,6 @@ use windows_sys::Win32::{
 
 #[derive(Default)]
 struct Controller {
-    session: Option<Drag>,
     active: bool,
     finish: Option<bool>,
 }
@@ -122,11 +121,10 @@ pub(super) fn begin_native(app: &TerminalApp, window: &Window, cx: &mut Context<
     if active(cx) || unsafe { GetAsyncKeyState(VK_LBUTTON as i32) } >= 0 {
         return;
     }
-    let Some(drag) = Drag::new(app, window, cx) else {
+    let Some(mut drag) = Drag::new(app, window, cx) else {
         return;
     };
     cx.set_global(Controller {
-        session: Some(drag),
         active: true,
         finish: None,
     });
@@ -135,35 +133,30 @@ pub(super) fn begin_native(app: &TerminalApp, window: &Window, cx: &mut Context<
             cx.background_executor()
                 .timer(Duration::from_millis(16))
                 .await;
-            let running = cx.update(|cx| {
-                let Some(mut drag) = cx.global_mut::<Controller>().session.take() else {
-                    return false;
-                };
-                let requested = cx.global_mut::<Controller>().finish.take();
-                let cancel =
-                    requested == Some(true) || unsafe { GetAsyncKeyState(VK_ESCAPE as i32) } < 0;
-                let released =
-                    requested == Some(false) || unsafe { GetAsyncKeyState(VK_LBUTTON as i32) } >= 0;
-                let mut pointer = POINT::default();
-                let positioned = unsafe { GetCursorPos(&mut pointer) } != 0;
-                let result = if positioned && !cancel {
-                    drag.advance(pointer, cx)
-                } else {
-                    Ok(())
-                };
-                if let Err(error) = &result {
-                    eprintln!("Tab drag: {error:#}");
-                }
-                if cancel || released || !positioned || result.is_err() {
-                    drag.finish(cancel || !positioned || result.is_err(), cx);
+            let requested = cx.update(|cx| cx.global_mut::<Controller>().finish.take());
+            let cancel =
+                requested == Some(true) || unsafe { GetAsyncKeyState(VK_ESCAPE as i32) } < 0;
+            let released =
+                requested == Some(false) || unsafe { GetAsyncKeyState(VK_LBUTTON as i32) } >= 0;
+            let mut pointer = POINT::default();
+            let positioned = unsafe { GetCursorPos(&mut pointer) } != 0;
+            let result = if positioned && !cancel {
+                drag.advance(pointer, cx).await
+            } else {
+                Ok(())
+            };
+            if let Err(error) = &result {
+                eprintln!("Tab drag: {error:#}");
+            }
+            // Closing or releasing the drag may have queued another request
+            // while GPUI was opening the detached window.
+            let queued = cx.update(|cx| cx.global_mut::<Controller>().finish.take());
+            let cancel = cancel || queued == Some(true) || !positioned || result.is_err();
+            if cancel || released || queued == Some(false) {
+                cx.update(|cx| {
+                    drag.finish(cancel, cx);
                     cx.global_mut::<Controller>().active = false;
-                    false
-                } else {
-                    cx.global_mut::<Controller>().session = Some(drag);
-                    true
-                }
-            });
-            if !running {
+                });
                 break;
             }
         }
@@ -204,23 +197,30 @@ impl Drag {
 
     /// Screen coordinates are physical pixels. Convert through each HWND so mixed
     /// DPI, negative monitor coordinates and custom titlebar insets stay aligned.
-    pub(super) fn advance(&mut self, pointer: POINT, cx: &mut App) -> anyhow::Result<()> {
-        if let Some(target) = self.target(pointer, cx)
-            && target.id != self.current.id
-        {
-            let restore_id = (target.id == self.origin.id).then_some(self.original_id);
-            self.transfer(target, pointer, restore_id, cx)?;
-            self.detached = false;
-        }
-        let current = self.current.clone();
-        let local = current.handle.update(cx, |_, window, _| {
-            let local = client_pointer(current.hwnd(), pointer, window.scale_factor());
-            (
-                local,
-                f32::from(window.viewport_size().width) - TerminalApp::tab_inset(),
-            )
+    pub(super) async fn advance(
+        &mut self,
+        pointer: POINT,
+        cx: &mut AsyncApp,
+    ) -> anyhow::Result<()> {
+        let should_detach = cx.update(|cx| -> anyhow::Result<bool> {
+            if let Some(target) = self.target(pointer, cx)
+                && target.id != self.current.id
+            {
+                let restore_id = (target.id == self.origin.id).then_some(self.original_id);
+                self.transfer(target, pointer, restore_id, cx)?;
+                self.detached = false;
+            }
+            if self.detached {
+                return Ok(false);
+            }
+            let current = &self.current;
+            current.handle.update(cx, |_, window, _| {
+                let local = client_pointer(current.hwnd(), pointer, window.scale_factor());
+                let viewport = f32::from(window.viewport_size().width) - TerminalApp::tab_inset();
+                outside_strip(local, viewport)
+            })
         })?;
-        if !self.detached && outside_strip(local.0, local.1) {
+        if should_detach {
             let target = if let Some(floating) = &self.floating {
                 floating.clone()
             } else {
@@ -228,35 +228,35 @@ impl Drag {
                 geometry.maximized = false;
                 geometry.x = None;
                 geometry.y = None;
-                let root = windows::open(Startup::Empty, geometry, None, cx)?;
-                let entry = cx
-                    .global::<windows::Windows>()
-                    .entries
-                    .iter()
-                    .find(|entry| entry.root.upgrade().as_ref() == Some(&root))
-                    .expect("new drag window is registered")
-                    .clone();
+                let opening = cx.update(|cx| windows::open(Startup::Empty, geometry, None, cx));
+                let entry = opening.await?;
+                // Include an empty window in cleanup even if transfer fails.
+                self.touched.push(entry.clone());
                 self.floating = Some(entry.clone());
                 entry
             };
+            if cx.update(|cx| cx.global::<Controller>().finish == Some(true)) {
+                return Ok(());
+            }
             if target.id != self.current.id {
-                self.transfer(target, pointer, None, cx)?;
+                cx.update(|cx| self.transfer(target, pointer, None, cx))?;
             }
             self.detached = true;
         }
-        if self.detached {
-            self.move_floating(pointer, cx)?;
-        }
-        let current = self.current.clone();
-        current.handle.update(cx, |app, window, cx| {
-            let local = client_pointer(current.hwnd(), pointer, window.scale_factor());
-            if let Some(drag) = &mut app.tab_drag {
-                drag.pointer = local;
+        cx.update(|cx| {
+            if self.detached {
+                self.move_floating(pointer, cx)?;
             }
-            app.update_tab_drag(window);
-            cx.notify();
-        })?;
-        Ok(())
+            let current = &self.current;
+            current.handle.update(cx, |app, window, cx| {
+                let local = client_pointer(current.hwnd(), pointer, window.scale_factor());
+                if let Some(drag) = &mut app.tab_drag {
+                    drag.pointer = local;
+                }
+                app.update_tab_drag(window);
+                cx.notify();
+            })
+        })
     }
 
     fn target(&self, pointer: POINT, cx: &mut App) -> Option<windows::Entry> {

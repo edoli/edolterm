@@ -1,7 +1,7 @@
 //! Real subprocess launches use the production pipe and the production window registry.
 use super::*;
 use crate::config::WindowingBehavior;
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use std::path::Path;
 
 async fn launch(cx: &mut AsyncApp, directory: Option<&Path>, new_window: bool) -> Result<()> {
@@ -153,9 +153,11 @@ async fn exercise(cx: &mut AsyncApp, dir: &Path) -> Result<()> {
     ensure!(tabs(&first, cx) == 4, "current desktop MRU failed");
     // Re-delivery of a request cannot create duplicate tabs.
     let request = crate::instance::Request::new(Some(cwd), false)?;
-    cx.update(|cx| windows::route(&request, None, cx))
+    windows::route(&request, None, cx)
+        .await
         .map_err(anyhow::Error::msg)?;
-    cx.update(|cx| windows::route(&request, None, cx))
+    windows::route(&request, None, cx)
+        .await
         .map_err(anyhow::Error::msg)?;
     ensure!(tabs(&first, cx) == 5, "duplicate request was applied twice");
     first.handle.update(cx, |app, window, cx| {
@@ -171,6 +173,12 @@ async fn exercise(cx: &mut AsyncApp, dir: &Path) -> Result<()> {
         window.dispatch_keystroke(Keystroke::parse("ctrl-shift-n")?, cx);
         Ok::<_, anyhow::Error>(())
     })??;
+    let began = Instant::now();
+    while entries(cx).len() == 3 && began.elapsed() < Duration::from_secs(5) {
+        cx.background_executor()
+            .timer(Duration::from_millis(30))
+            .await;
+    }
     ensure!(entries(cx).len() == 4, "new window shortcut failed");
     first
         .handle
@@ -233,8 +241,11 @@ async fn exercise(cx: &mut AsyncApp, dir: &Path) -> Result<()> {
     let expected = snapshot.tabs.len();
     let expected_tabs = snapshot.tabs.clone();
     let expected_active = snapshot.active;
-    let restored =
-        cx.update(|cx| windows::open(Startup::Restore(snapshot.clone()), snapshot, None, cx))?;
+    let restore_started = Instant::now();
+    let entry = cx
+        .update(|cx| windows::open(Startup::Restore(snapshot.clone()), snapshot, None, cx))
+        .await?;
+    let restored = entry.root.upgrade().context("restored window closed")?;
     ensure!(
         restored.read_with(cx, |app, _| app.tabs.len()) == expected,
         "multi-window tab restoration failed"
@@ -244,28 +255,25 @@ async fn exercise(cx: &mut AsyncApp, dir: &Path) -> Result<()> {
             app.active == expected_active,
             "restore changed the selected tab"
         );
-        ensure!(
-            app.tabs
-                .iter()
-                .all(|tab| tab.terminal.as_ref().unwrap().read(cx).session.is_none()),
-            "restoration blocked on shell creation"
-        );
-        let selected = app.tabs[app.active]
-            .terminal
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        let terminal = app.tabs[app.active].terminal.as_ref().unwrap().read(cx);
+        let selected = terminal
             .startup_sequence()
-            .unwrap();
+            .context("selected tab did not start its shell")?;
+        // The selected shell can become ready while awaiting the window task.
+        let can_start_background = terminal.error.is_some()
+            || terminal.exited
+            || terminal
+                .session
+                .as_ref()
+                .is_some_and(|session| session.prompt_reported())
+            || restore_started.elapsed() >= Duration::from_secs(3);
         for (index, tab) in app.tabs.iter().enumerate() {
-            if index != app.active {
+            if index != app.active
+                && let Some(sequence) = tab.terminal.as_ref().unwrap().read(cx).startup_sequence()
+            {
+                ensure!(sequence > selected, "a background shell started first");
                 ensure!(
-                    tab.terminal
-                        .as_ref()
-                        .unwrap()
-                        .read(cx)
-                        .startup_sequence()
-                        .is_none(),
+                    can_start_background,
                     "a background shell started before the active prompt"
                 );
             }
@@ -283,7 +291,6 @@ async fn exercise(cx: &mut AsyncApp, dir: &Path) -> Result<()> {
         }
         Ok::<_, anyhow::Error>(selected)
     })?;
-    let entry = entries(cx).last().unwrap().clone();
     entry.handle.update(cx, |app, window, cx| {
         if app.tabs.len() > 1 {
             let next = (app.active + 1) % app.tabs.len();
@@ -371,7 +378,7 @@ async fn profile_launches(cx: &mut AsyncApp, dir: &Path) -> Result<()> {
     let mut stale = crate::instance::Request::new(None, false)?;
     stale.profile = Some("__removed_profile__".into());
     ensure!(
-        cx.update(|cx| windows::route(&stale, None, cx)).is_err(),
+        windows::route(&stale, None, cx).await.is_err(),
         "stale profile silently used default"
     );
     ensure!(

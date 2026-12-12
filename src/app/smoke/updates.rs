@@ -110,15 +110,8 @@ pub(super) async fn run(
         "automatic release lookup was duplicated"
     );
 
-    let second = cx.update(windows::open_default)?;
-    let entry = cx.update(|cx| {
-        cx.global::<windows::Windows>()
-            .entries
-            .last()
-            .unwrap()
-            .clone()
-    });
-    let inherited = second.read_with(cx, |app, cx| app.has_update(cx));
+    let entry = cx.update(windows::open_default).await?;
+    let inherited = entry.handle.update(cx, |app, _, cx| app.has_update(cx))?;
     entry
         .handle
         .update(cx, |app, window, cx| app.close_window(window, cx))?;

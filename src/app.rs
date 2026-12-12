@@ -2065,6 +2065,7 @@ pub fn run(launch_options: crate::cli::Options) {
     platform::trace_startup("gpui_start");
     gpui_platform::application()
         .with_assets(icons::Assets)
+        .with_quit_mode(QuitMode::Explicit)
         .run(move |cx| {
             platform::trace_startup("gpui_ready");
             let (settings, launch_profile, starts, profile_error) = match bootstrap.join() {
@@ -2092,26 +2093,15 @@ pub fn run(launch_options: crate::cli::Options) {
             #[cfg(not(debug_assertions))]
             let update_taskbar = true;
             #[cfg(windows)]
-            {
+            let requests = {
                 let requests = host.as_ref().map(|host| host.requests.clone());
                 cx.global_mut::<windows::Windows>()._host = host;
-                if let Some(requests) = requests {
-                    cx.spawn(async move |cx| {
-                        while let Ok(mut envelope) = requests.recv().await {
-                            let result = cx.update(|cx| {
-                                windows::route(&envelope.request, envelope.handoff.take(), cx)
-                            });
-                            let _ = envelope.reply.send(result);
-                        }
-                    })
-                    .detach();
-                }
-            }
+                requests
+            };
             cx.on_window_closed(|cx, id| {
-                cx.global_mut::<windows::Windows>()
-                    .entries
-                    .retain(|entry| entry.id != id.as_u64());
-                if cx.windows().is_empty() {
+                let registry = cx.global_mut::<windows::Windows>();
+                registry.entries.retain(|entry| entry.id != id.as_u64());
+                if !registry.opening_initial_windows && cx.windows().is_empty() {
                     cx.quit();
                 }
             })
@@ -2132,57 +2122,71 @@ pub fn run(launch_options: crate::cli::Options) {
             } else {
                 vec![saved.clone()]
             };
-            let mut first = None;
-            let mut handles = Vec::new();
-            for geometry in initial_windows {
-                let startup =
-                    if launch_profile.is_some() || launch_options.working_directory.is_some() {
-                        Startup::Launch {
-                            profile: launch_profile.clone(),
-                            directory: launch_options.working_directory.clone(),
+            cx.spawn(async move |cx| {
+                let mut entries = Vec::new();
+                for (index, geometry) in initial_windows.into_iter().enumerate() {
+                    let startup =
+                        if launch_profile.is_some() || launch_options.working_directory.is_some() {
+                            Startup::Launch {
+                                profile: launch_profile.clone(),
+                                directory: launch_options.working_directory.clone(),
+                            }
+                        } else {
+                            Startup::Restore(geometry.clone())
+                        };
+                    #[cfg(windows)]
+                    let startup = incoming.take().map(Startup::Handoff).unwrap_or(startup);
+                    let opening =
+                        cx.update(|cx| windows::open(startup, geometry, error.clone(), cx));
+                    match opening.await {
+                        Ok(entry) => entries.push((index, entry)),
+                        Err(error) => {
+                            eprintln!("{}", crate::tf!("failed_to_open_window_error", error => format!("{:#}", error)));
                         }
-                    } else {
-                        Startup::Restore(geometry.clone())
-                    };
-                #[cfg(windows)]
-                let startup = incoming.take().map(Startup::Handoff).unwrap_or(startup);
-                match windows::open(startup, geometry, error.clone(), cx) {
-                    Ok(root) => {
-                        if first.is_none() {
-                            first = Some(root);
-                        }
-                        handles.push(
-                            cx.global::<windows::Windows>()
-                                .entries
-                                .last()
-                                .unwrap()
-                                .handle,
-                        );
-                    }
-                    Err(error) => {
-                        eprintln!("{}", crate::tf!("failed_to_open_window_error", error => format!("{:#}", error)));
                     }
                 }
-            }
-            if handles.is_empty() {
-                cx.quit();
-                return;
-            }
-            let active = saved.active_window.min(handles.len() - 1);
-            let _ = handles[active].update(cx, |_, window, _| window.activate_window());
-            if update_taskbar {
-                let root = cx.global::<windows::Windows>().entries[active].root.clone();
-                let _ = handles[active].update(cx, |_, window, _| {
-                    taskbar::start(root.clone(), window);
-                    updates::schedule(root, window);
+                let started = cx.update(|cx| {
+                    let registry = cx.global_mut::<windows::Windows>();
+                    registry.opening_initial_windows = false;
+                    entries.retain(|(_, entry)| registry.entries.iter().any(|live| live.id == entry.id));
+                    let active = entries.iter().rev()
+                        .find(|(index, _)| *index <= saved.active_window)
+                        .or_else(|| entries.first());
+                    if let Some((_, entry)) = active {
+                        let _ = entry.handle.update(cx, |_, window, _| {
+                            window.activate_window();
+                            if update_taskbar {
+                                taskbar::start(entry.root.clone(), window);
+                                updates::schedule(entry.root.clone(), window);
+                            }
+                        });
+                    } else if cx.windows().is_empty() {
+                        cx.quit();
+                        return false;
+                    }
+                    #[cfg(debug_assertions)]
+                    if let Some(mode) = smoke_mode
+                        && let Some((_, entry)) = entries.first()
+                        && let Some(root) = entry.root.upgrade()
+                    {
+                        let _ = AnyWindowHandle::from(entry.handle).update(cx, |_, window, cx| {
+                            smoke::start(root, mode, launch_options.working_directory, window, cx);
+                        });
+                    }
+                    true
                 });
-            }
-            #[cfg(debug_assertions)]
-            if let Some(mode) = smoke_mode {
-                let root = first.unwrap();
-                let _ = AnyWindowHandle::from(handles[0]).update(cx, |_, window, cx| {
-                    smoke::start(root, mode, launch_options.working_directory, window, cx);
-                });
-            }
+                if !started {
+                    return;
+                }
+                #[cfg(windows)]
+                if let Some(requests) = requests {
+                    while let Ok(mut envelope) = requests.recv().await {
+                        let result =
+                            windows::route(&envelope.request, envelope.handoff.take(), cx).await;
+                        let _ = envelope.reply.send(result);
+                    }
+                }
+            })
+            .detach();
         });
 }

@@ -4,9 +4,11 @@ pub(super) fn align_ascii_cells(mut line: gpui::ShapedLine, cell_width: f32) -> 
     debug_assert!(line.text.is_ascii());
     let mut runs = line.runs.clone();
     for run in &mut runs {
-        for glyph in &mut run.glyphs {
+        let mut glyphs = std::mem::take(&mut run.glyphs).into_vec();
+        for glyph in &mut glyphs {
             glyph.position.x = gpui::px(glyph.index as f32 * cell_width);
         }
+        run.glyphs = gpui::ShapedGlyphs::from_vec(glyphs);
     }
     *line = std::sync::Arc::new(gpui::LineLayout {
         font_size: line.font_size,

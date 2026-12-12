@@ -362,15 +362,7 @@ async fn languages(
     let (original, active, page) = root.read_with(cx, |app, _| {
         (app.settings.clone(), app.active, app.settings_page)
     });
-    let second = cx.update(windows::open_default)?;
-    let second_entry = cx.update(|cx| {
-        cx.global::<windows::Windows>()
-            .entries
-            .iter()
-            .find(|entry| entry.root.upgrade().is_some_and(|entity| entity == second))
-            .unwrap()
-            .clone()
-    });
+    let second_entry = cx.update(windows::open_default).await?;
     second_entry.handle.update(cx, |app, window, cx| {
         app.settings_tab(window, cx);
     })?;

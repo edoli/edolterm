@@ -105,6 +105,8 @@ pub struct TerminalView {
     window_id: u64,
     grid_size: GridSize,
     startup: Option<startup::Pending>,
+    #[cfg(all(feature = "ui-tests", debug_assertions))]
+    startup_sequence: Option<u64>,
     startup_task: Option<Task<()>>,
     #[cfg(windows)]
     handoff: Option<crate::handoff::Incoming>,
@@ -156,6 +158,8 @@ impl TerminalView {
             window_id: window.window_handle().window_id().as_u64(),
             grid_size: GridSize::default(),
             startup: None,
+            #[cfg(all(feature = "ui-tests", debug_assertions))]
+            startup_sequence: None,
             startup_task: None,
             #[cfg(windows)]
             handoff: None,
@@ -311,6 +315,10 @@ impl TerminalView {
             selected,
         );
         let result = startup.result.clone();
+        #[cfg(all(feature = "ui-tests", debug_assertions))]
+        {
+            self.startup_sequence = Some(startup.sequence());
+        }
         self.startup = Some(startup);
         self.startup_task = Some(cx.spawn(async move |this, cx| {
             let result = result.recv().await.unwrap_or_else(|_| {
@@ -392,7 +400,7 @@ impl TerminalView {
 
     #[cfg(all(feature = "ui-tests", debug_assertions))]
     pub(crate) fn startup_sequence(&self) -> Option<u64> {
-        self.startup.as_ref().map(startup::Pending::sequence)
+        self.startup_sequence
     }
 
     pub fn is_running(&self) -> bool {
