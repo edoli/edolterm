@@ -77,6 +77,7 @@ bitflags! {
         const REPORT_ALTERNATE_KEYS   = 1 << 20;
         const REPORT_ALL_KEYS_AS_ESC  = 1 << 21;
         const REPORT_ASSOCIATED_TEXT  = 1 << 22;
+        const WIN32_INPUT             = 1 << 23;
         const MOUSE_MODE              = Self::MOUSE_REPORT_CLICK.bits() | Self::MOUSE_MOTION.bits() | Self::MOUSE_DRAG.bits();
         const KITTY_KEYBOARD_PROTOCOL = Self::DISAMBIGUATE_ESC_CODES.bits()
                                       | Self::REPORT_EVENT_TYPES.bits()
@@ -295,6 +296,9 @@ pub struct Term<T> {
     /// Mode flags.
     mode: TermMode,
 
+    /// Frame to present while a synchronized update changes the live grid.
+    synchronized_snapshot: Option<Arc<RenderSnapshot>>,
+
     /// Scroll region.
     ///
     /// Range going from top to bottom of the terminal, indexed from the top of the viewport.
@@ -441,6 +445,7 @@ impl<T> Term<T> {
             selection: Default::default(),
             title: Default::default(),
             mode: Default::default(),
+            synchronized_snapshot: None,
         }
     }
 
@@ -641,6 +646,26 @@ impl<T> Term<T> {
         RenderableContent::new(self)
     }
 
+    /// Capture the terminal frame currently available for display.
+    pub fn render_snapshot(&self) -> Arc<RenderSnapshot> {
+        self.synchronized_snapshot.clone().unwrap_or_else(|| {
+            let content = RenderableContent::new(self);
+            Arc::new(RenderSnapshot {
+                cells: content.display_iter.map(|cell| (cell.point, cell.cell.clone())).collect(),
+                cursor: content.cursor,
+                display_offset: content.display_offset,
+                colors: *content.colors,
+                selection: content.selection,
+                history_size: self.history_size(),
+            })
+        })
+    }
+
+    /// Frame held for display during a synchronized update.
+    pub fn synchronized_snapshot(&self) -> Option<&Arc<RenderSnapshot>> {
+        self.synchronized_snapshot.as_ref()
+    }
+
     /// Access to the raw grid data structure.
     pub fn grid(&self) -> &Grid<Cell> {
         &self.grid
@@ -807,6 +832,7 @@ impl<T> Term<T> {
     where
         T: EventListener,
     {
+        self.synchronized_snapshot = None;
         self.event_proxy.send_event(Event::Exit);
     }
 
@@ -1852,6 +1878,7 @@ impl<T: EventListener> Handler for Term<T> {
         // Preserve vi mode across resets.
         self.mode &= TermMode::VI;
         self.mode.insert(TermMode::default());
+        self.synchronized_snapshot = None;
 
         self.event_proxy.send_event(Event::CursorBlinkingChange);
         self.mark_fully_damaged();
@@ -1968,6 +1995,7 @@ impl<T: EventListener> Handler for Term<T> {
             },
             NamedPrivateMode::ReportFocusInOut => self.mode.insert(TermMode::FOCUS_IN_OUT),
             NamedPrivateMode::BracketedPaste => self.mode.insert(TermMode::BRACKETED_PASTE),
+            NamedPrivateMode::Win32Input => self.mode.insert(TermMode::WIN32_INPUT),
             // Mouse encodings are mutually exclusive.
             NamedPrivateMode::SgrMouse => {
                 self.mode.remove(TermMode::UTF8_MOUSE);
@@ -1989,7 +2017,11 @@ impl<T: EventListener> Handler for Term<T> {
                 style.blinking = true;
                 self.event_proxy.send_event(Event::CursorBlinkingChange);
             },
-            NamedPrivateMode::SyncUpdate => (),
+            NamedPrivateMode::SyncUpdate => {
+                if self.synchronized_snapshot.is_none() {
+                    self.synchronized_snapshot = Some(self.render_snapshot());
+                }
+            },
         }
     }
 
@@ -2027,6 +2059,7 @@ impl<T: EventListener> Handler for Term<T> {
             },
             NamedPrivateMode::ReportFocusInOut => self.mode.remove(TermMode::FOCUS_IN_OUT),
             NamedPrivateMode::BracketedPaste => self.mode.remove(TermMode::BRACKETED_PASTE),
+            NamedPrivateMode::Win32Input => self.mode.remove(TermMode::WIN32_INPUT),
             NamedPrivateMode::SgrMouse => self.mode.remove(TermMode::SGR_MOUSE),
             NamedPrivateMode::Utf8Mouse => self.mode.remove(TermMode::UTF8_MOUSE),
             NamedPrivateMode::AlternateScroll => self.mode.remove(TermMode::ALTERNATE_SCROLL),
@@ -2038,7 +2071,7 @@ impl<T: EventListener> Handler for Term<T> {
                 style.blinking = false;
                 self.event_proxy.send_event(Event::CursorBlinkingChange);
             },
-            NamedPrivateMode::SyncUpdate => (),
+            NamedPrivateMode::SyncUpdate => self.synchronized_snapshot = None,
         }
     }
 
@@ -2081,7 +2114,8 @@ impl<T: EventListener> Handler for Term<T> {
                 NamedPrivateMode::BracketedPaste => {
                     self.mode.contains(TermMode::BRACKETED_PASTE).into()
                 },
-                NamedPrivateMode::SyncUpdate => ModeState::Reset,
+                NamedPrivateMode::Win32Input => self.mode.contains(TermMode::WIN32_INPUT).into(),
+                NamedPrivateMode::SyncUpdate => self.synchronized_snapshot.is_some().into(),
                 NamedPrivateMode::ColumnMode => ModeState::NotSupported,
             },
             PrivateMode::Unknown(_) => ModeState::NotSupported,
@@ -2385,6 +2419,16 @@ impl RenderableCursor {
 
         Self { shape, point }
     }
+}
+
+/// Owned frame data for painting without holding the terminal lock.
+pub struct RenderSnapshot {
+    pub cells: Vec<(Point, Cell)>,
+    pub cursor: RenderableCursor,
+    pub display_offset: usize,
+    pub colors: Colors,
+    pub selection: Option<SelectionRange>,
+    pub history_size: usize,
 }
 
 /// Visible terminal content.

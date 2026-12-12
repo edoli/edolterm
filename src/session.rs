@@ -6,7 +6,7 @@ use alacritty_terminal::{
     event_loop::{EventLoop, EventLoopSender, Msg},
     grid::{Dimensions, Scroll},
     sync::FairMutex,
-    term::{Config, Osc52},
+    term::{Config, Osc52, TermMode},
     tty,
     vte::ansi::{CursorShape, CursorStyle},
 };
@@ -19,8 +19,6 @@ use std::{
     },
 };
 
-#[path = "session/input_modes.rs"]
-mod input_modes;
 #[path = "session/working_directory.rs"]
 mod working_directory;
 
@@ -90,7 +88,6 @@ impl From<GridSize> for WindowSize {
 pub struct Session {
     pub terminal: Arc<FairMutex<Terminal>>,
     cwd: working_directory::WorkingDirectory,
-    input_modes: input_modes::InputModes,
     pub size: GridSize,
     pub pending: Arc<AtomicBool>,
     sender: EventLoopSender,
@@ -228,8 +225,7 @@ impl Session {
         rx: async_channel::Receiver<Event>,
     ) -> Result<(Self, async_channel::Receiver<Event>)> {
         let cwd = working_directory::WorkingDirectory::new(cwd);
-        let input_modes = input_modes::InputModes::default();
-        let pty = working_directory::TrackedPty::new(pty, cwd.clone(), input_modes.clone());
+        let pty = working_directory::TrackedPty::new(pty, cwd.clone());
         let event_loop = EventLoop::new(terminal.clone(), proxy, pty, true, false)?;
         let sender = event_loop.channel();
         let io_thread = event_loop.spawn();
@@ -245,7 +241,6 @@ impl Session {
             Self {
                 terminal,
                 cwd,
-                input_modes,
                 size,
                 sender,
                 pending,
@@ -268,7 +263,7 @@ impl Session {
     }
 
     pub fn win32_input_mode(&self) -> bool {
-        self.input_modes.win32()
+        self.terminal.lock().mode().contains(TermMode::WIN32_INPUT)
     }
 
     pub fn input(&self, bytes: impl Into<Vec<u8>>) {
@@ -315,6 +310,156 @@ impl Drop for Session {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn reports_win32_input_mode_from_the_terminal_state() {
+        use alacritty_terminal::vte::ansi::Processor;
+
+        let (tx, rx) = async_channel::unbounded();
+        let proxy = EventProxy {
+            tx,
+            pending: Arc::new(AtomicBool::new(false)),
+        };
+        let mut terminal = Term::new(
+            term_config(&Settings::default()),
+            &GridSize::default(),
+            proxy,
+        );
+        let mut parser: Processor = Processor::new();
+        let report = |expected: &[&str]| {
+            let replies: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+                .filter_map(|event| match event {
+                    Event::PtyWrite(reply) => Some(reply),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(replies, expected);
+        };
+
+        parser.advance(&mut terminal, b"\x1b[?9001$p");
+        report(&["\x1b[?9001;2$y"]);
+
+        parser.advance(
+            &mut terminal,
+            b"\x1b[?9001:1h\x1b[?1:1;9001h\x1b[?1;9001:1h",
+        );
+        assert!(
+            !terminal
+                .mode()
+                .intersects(TermMode::WIN32_INPUT | TermMode::APP_CURSOR)
+        );
+        parser.advance(&mut terminal, b"\x1b[?9001:1$p\x1b[?9001;1:1$p");
+        report(&[]);
+
+        for byte in b"\x1b[?1;9001h" {
+            parser.advance(&mut terminal, &[*byte]);
+        }
+        assert!(terminal.mode().contains(TermMode::WIN32_INPUT));
+        parser.advance(&mut terminal, b"\x1b[?2004h\x1b[?2004$p\x1b[?9001$p");
+        report(&["\x1b[?2004;1$y", "\x1b[?9001;1$y"]);
+
+        parser.advance(&mut terminal, b"\x1b[?2004:1;9001l\x1b[?9001:1;2004l");
+        assert!(
+            terminal
+                .mode()
+                .contains(TermMode::WIN32_INPUT | TermMode::BRACKETED_PASTE)
+        );
+
+        parser.advance(&mut terminal, b"\x1b[?9001l\x1b[?9001$p");
+        assert!(!terminal.mode().contains(TermMode::WIN32_INPUT));
+        report(&["\x1b[?9001;2$y"]);
+
+        parser.advance(&mut terminal, b"\x1b[?9001h\x1bc\x1b[?9001$p");
+        assert!(!terminal.mode().contains(TermMode::WIN32_INPUT));
+        report(&["\x1b[?9001;2$y"]);
+
+        parser.advance(&mut terminal, b"\x1b[?9002$p");
+        report(&["\x1b[?9002;0$y"]);
+    }
+
+    #[test]
+    fn synchronized_output_commits_frames_separately_from_input_modes() {
+        use alacritty_terminal::vte::ansi::Processor;
+
+        let (tx, rx) = async_channel::unbounded();
+        let proxy = EventProxy {
+            tx,
+            pending: Arc::new(AtomicBool::new(false)),
+        };
+        let mut terminal = Term::new(
+            term_config(&Settings::default()),
+            &GridSize::default(),
+            proxy,
+        );
+        let mut parser: Processor = Processor::new_with_unbuffered_sync();
+        let replies = || {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .filter_map(|event| match event {
+                    Event::PtyWrite(reply) => Some(reply),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // The previously visible frame may arrive in the same read as the start of the update.
+        parser.advance(&mut terminal, b"old\x1b[?20");
+        parser.advance(
+            &mut terminal,
+            b"26h\rnew\x1b[?9001h\x1b[?2004h\x1b[?2004$p\x1b[?9001$p\x1b[?2026$p",
+        );
+        let held = terminal.render_snapshot();
+        assert_eq!(held.cells[0].1.c, 'o');
+        assert_eq!(
+            terminal
+                .renderable_content()
+                .display_iter
+                .next()
+                .unwrap()
+                .cell
+                .c,
+            'n'
+        );
+        assert!(
+            terminal
+                .mode()
+                .contains(TermMode::WIN32_INPUT | TermMode::BRACKETED_PASTE)
+        );
+        assert_eq!(
+            replies(),
+            ["\x1b[?2004;1$y", "\x1b[?9001;1$y", "\x1b[?2026;1$y"]
+        );
+
+        terminal.resize(GridSize {
+            cols: 80,
+            ..GridSize::default()
+        });
+        let deadline = parser.sync_timeout().sync_timeout().unwrap();
+        parser.advance(&mut terminal, b"\x1b[?2026h\x1b[?9001l\x1b[?9001$p");
+        assert_eq!(parser.sync_timeout().sync_timeout(), Some(deadline));
+        assert!(Arc::ptr_eq(&held, &terminal.render_snapshot()));
+        assert!(!terminal.mode().contains(TermMode::WIN32_INPUT));
+        assert_eq!(replies(), ["\x1b[?9001;2$y"]);
+
+        // Ending one update and starting the next in the same read publishes the intervening frame.
+        parser.advance(&mut terminal, b"\x1b[?2026l\x1b[?2026h\rlast");
+        assert_eq!(terminal.render_snapshot().cells[0].1.c, 'n');
+        assert!(parser.sync_timeout().sync_timeout().is_some());
+        parser.stop_sync(&mut terminal);
+        assert_eq!(terminal.render_snapshot().cells[0].1.c, 'l');
+        assert_eq!(parser.sync_timeout().sync_timeout(), None);
+
+        parser.advance(
+            &mut terminal,
+            b"\x1b[?2026h\x1b[?9001h\x1bc\x1b[?2026$p\x1b[?9001$p",
+        );
+        assert!(terminal.synchronized_snapshot().is_none());
+        assert_eq!(parser.sync_timeout().sync_timeout(), None);
+        assert_eq!(replies(), ["\x1b[?2026;2$y", "\x1b[?9001;2$y"]);
+
+        parser.advance(&mut terminal, b"A\x1b[?2026h\rB\x1b[?2026l");
+        assert_eq!(terminal.render_snapshot().cells[0].1.c, 'B');
+        assert_eq!(parser.sync_timeout().sync_timeout(), None);
+    }
 
     #[test]
     #[cfg(windows)]

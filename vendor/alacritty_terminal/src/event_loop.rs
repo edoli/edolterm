@@ -116,6 +116,7 @@ where
         // Reserve the next terminal lock for PTY reading.
         let _terminal_lease = Some(self.terminal.lease());
         let mut terminal = None;
+        let mut previous_snapshot = None;
 
         loop {
             // Read from the PTY.
@@ -137,12 +138,16 @@ where
             // Attempt to lock the terminal.
             let terminal = match &mut terminal {
                 Some(terminal) => terminal,
-                None => terminal.insert(match self.terminal.try_lock_unfair() {
-                    // Force block if we are at the buffer size limit.
-                    None if unprocessed >= READ_BUFFER_SIZE => self.terminal.lock_unfair(),
-                    None => continue,
-                    Some(terminal) => terminal,
-                }),
+                None => {
+                    let guard = match self.terminal.try_lock_unfair() {
+                        // Force block if we are at the buffer size limit.
+                        None if unprocessed >= READ_BUFFER_SIZE => self.terminal.lock_unfair(),
+                        None => continue,
+                        Some(terminal) => terminal,
+                    };
+                    previous_snapshot = guard.synchronized_snapshot().cloned();
+                    terminal.insert(guard)
+                },
             };
 
             // Write a copy of the bytes to the ref test file.
@@ -162,8 +167,14 @@ where
             }
         }
 
-        // Queue terminal redraw unless all processed bytes were synchronized.
-        if state.parser.sync_bytes_count() < processed && processed > 0 {
+        // A new snapshot can contain output from before the update started,
+        // even if the same read also contains output hidden by the update.
+        let same_snapshot = terminal
+            .as_deref()
+            .and_then(Term::synchronized_snapshot)
+            .zip(previous_snapshot.as_ref())
+            .is_some_and(|(current, previous)| Arc::ptr_eq(current, previous));
+        if processed > 0 && !same_snapshot {
             self.event_proxy.send_event(Event::Wakeup);
         }
 
@@ -226,9 +237,9 @@ where
 
             'event_loop: loop {
                 // Wakeup the event loop when a synchronized update timeout was reached.
-                let handler = state.parser.sync_timeout();
+                let deadline = state.parser.sync_timeout().sync_timeout();
                 let timeout =
-                    handler.sync_timeout().map(|st| st.saturating_duration_since(Instant::now()));
+                    deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
 
                 events.clear();
                 if let Err(err) = self.poll.wait(&mut events, timeout) {
@@ -241,10 +252,12 @@ where
                     }
                 }
 
-                // Handle synchronized update timeout.
-                if events.is_empty() && self.rx.peek().is_none() {
+                // Release the frame even if PTY activity keeps waking the poller.
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                     state.parser.stop_sync(&mut *self.terminal.lock());
                     self.event_proxy.send_event(Event::Wakeup);
+                }
+                if events.is_empty() && self.rx.peek().is_none() {
                     continue;
                 }
 
@@ -397,11 +410,20 @@ impl EventLoopSender {
 ///
 /// Contains list of items to write, current write state, etc. Anything that
 /// would otherwise be mutated on the `EventLoop` goes here.
-#[derive(Default)]
 pub struct State {
     write_list: VecDeque<Cow<'static, [u8]>>,
     writing: Option<Writing>,
     parser: ansi::Processor,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            write_list: VecDeque::new(),
+            writing: None,
+            parser: ansi::Processor::new_with_unbuffered_sync(),
+        }
+    }
 }
 
 impl State {
