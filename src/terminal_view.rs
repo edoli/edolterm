@@ -1000,32 +1000,29 @@ impl TerminalView {
         let Some(s) = &self.session else {
             return frame;
         };
-        // Copy a compact snapshot while locked. Shaping and painting never hold the PTY lock.
-        let (cells, cursor, offset, colors, selection, history) = {
+        // Shaping and painting use the display snapshot without holding the PTY lock.
+        let (snapshot, synchronized) = {
             let term = s.terminal.lock();
-            let content = term.renderable_content();
-            let cells = content
-                .display_iter
-                .map(|c| (c.point, c.cell.clone()))
-                .collect::<Vec<_>>();
             (
-                cells,
-                content.cursor,
-                content.display_offset,
-                *content.colors,
-                content.selection,
-                term.history_size(),
+                term.render_snapshot(),
+                term.synchronized_snapshot().is_some(),
             )
         };
+        let cursor = snapshot.cursor;
+        let offset = snapshot.display_offset;
+        let colors = &snapshot.colors;
+        let selection = snapshot.selection;
+        let history = snapshot.history_size;
         let origin = bounds.origin + point(px(8.), px(self.grid_top));
-        let hovered_link = links::activation(window.modifiers())
+        let hovered_link = (!synchronized && links::activation(window.modifiers()))
             .then(|| self.link_at(window.mouse_position()))
             .flatten();
         let focused = self.focus.is_focused(window) && window.is_window_active();
         let mut spans: Vec<TextSpan> = Vec::with_capacity(rows);
-        for (p, cell) in cells {
+        for (cell_point, cell) in &snapshot.cells {
+            let p = *cell_point;
             let row = p.line.0 + offset as i32;
-            if row < 0 || row as usize >= rows {
+            if row < 0 || row as usize >= rows || p.column.0 >= cols {
                 continue;
             }
             let pos = origin
@@ -1036,8 +1033,8 @@ impl TerminalView {
             let wide = cell.flags.contains(Flags::WIDE_CHAR);
             let mut fg = theme
                 .terminal
-                .color(cell.fg, &colors, cell.flags.contains(Flags::BOLD));
-            let mut bg = theme.terminal.color(cell.bg, &colors, false);
+                .color(cell.fg, colors, cell.flags.contains(Flags::BOLD));
+            let mut bg = theme.terminal.color(cell.bg, colors, false);
             if cell.flags.contains(Flags::INVERSE) {
                 std::mem::swap(&mut fg, &mut bg);
             }
@@ -1087,7 +1084,7 @@ impl TerminalView {
                 }
                 frame
                     .quads
-                    .push(fill(bounds, theme.terminal.indexed(258, &colors)));
+                    .push(fill(bounds, theme.terminal.indexed(258, colors)));
             }
             if p == cursor.point {
                 self.cursor_bounds =

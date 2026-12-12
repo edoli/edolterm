@@ -217,6 +217,10 @@ impl super::TerminalView {
             return None;
         }
         let term = session.terminal.lock();
+        // Hit testing reads the live grid, which can differ from the displayed frame.
+        if term.synchronized_snapshot().is_some() {
+            return None;
+        }
         at(
             &term,
             Point::new(

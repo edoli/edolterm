@@ -256,11 +256,18 @@ struct SyncState<T: Timeout> {
 
     /// Bytes read during the synchronized update.
     buffer: Vec<u8>,
+
+    /// Buffer the input stream instead of leaving frame presentation to the handler.
+    buffered: bool,
 }
 
 impl<T: Timeout> Default for SyncState<T> {
     fn default() -> Self {
-        Self { buffer: Vec::with_capacity(SYNC_BUFFER_SIZE), timeout: Default::default() }
+        Self {
+            buffer: Vec::with_capacity(SYNC_BUFFER_SIZE),
+            timeout: Default::default(),
+            buffered: true,
+        }
     }
 }
 
@@ -288,6 +295,23 @@ impl<T: Timeout> Processor<T> {
         Self::default()
     }
 
+    /// Keep parsing during synchronized updates. The handler defers frame presentation.
+    ///
+    /// The caller must still honor the synchronized update timeout.
+    pub fn new_with_unbuffered_sync() -> Self {
+        Self {
+            state: ProcessorState {
+                preceding_char: None,
+                sync_state: SyncState {
+                    timeout: T::default(),
+                    buffer: Vec::new(),
+                    buffered: false,
+                },
+            },
+            parser: crate::Parser::new(),
+        }
+    }
+
     /// Synchronized update timeout.
     pub fn sync_timeout(&self) -> &T {
         &self.state.sync_state.timeout
@@ -301,7 +325,7 @@ impl<T: Timeout> Processor<T> {
     {
         let mut processed = 0;
         while processed != bytes.len() {
-            if self.state.sync_state.timeout.pending_timeout() {
+            if self.state.sync_state.buffered && self.state.sync_state.timeout.pending_timeout() {
                 processed += self.advance_sync(handler, &bytes[processed..]);
             } else {
                 let mut performer = Performer::new(&mut self.state, handler);
@@ -316,7 +340,12 @@ impl<T: Timeout> Processor<T> {
     where
         H: Handler,
     {
-        self.stop_sync_internal(handler, None);
+        if self.state.sync_state.buffered {
+            self.stop_sync_internal(handler, None);
+        } else {
+            self.state.sync_state.timeout.clear_timeout();
+            handler.unset_private_mode(NamedPrivateMode::SyncUpdate.into());
+        }
     }
 
     /// End a synchronized update.
@@ -1618,10 +1647,14 @@ where
             },
             ('h', [b'?']) => {
                 for param in params_iter.map(|param| param[0]) {
-                    // Handle sync updates opaquely.
                     if param == NamedPrivateMode::SyncUpdate as u16 {
-                        self.state.sync_state.timeout.set_timeout(SYNC_UPDATE_TIMEOUT);
-                        self.terminated = true;
+                        let sync = &mut self.state.sync_state;
+                        // Repeated begin sequences must not keep presentation frozen.
+                        if sync.buffered || !sync.timeout.pending_timeout() {
+                            sync.timeout.set_timeout(SYNC_UPDATE_TIMEOUT);
+                        }
+                        // Only the buffered path needs to interrupt normal parsing.
+                        self.terminated = sync.buffered;
                     }
 
                     handler.set_private_mode(PrivateMode::new(param))
@@ -1687,7 +1720,10 @@ where
             },
             ('l', [b'?']) => {
                 for param in params_iter.map(|param| param[0]) {
-                    handler.unset_private_mode(PrivateMode::new(param))
+                    if param == NamedPrivateMode::SyncUpdate as u16 && !self.state.sync_state.buffered {
+                        self.state.sync_state.timeout.clear_timeout();
+                    }
+                    handler.unset_private_mode(PrivateMode::new(param));
                 }
             },
             ('M', []) => handler.delete_lines(next_param_or(1) as usize),
@@ -1822,7 +1858,12 @@ where
             (b'H', []) => self.handler.set_horizontal_tabstop(),
             (b'M', []) => self.handler.reverse_index(),
             (b'Z', []) => self.handler.identify_terminal(None),
-            (b'c', []) => self.handler.reset_state(),
+            (b'c', []) => {
+                if !self.state.sync_state.buffered {
+                    self.state.sync_state.timeout.clear_timeout();
+                }
+                self.handler.reset_state();
+            },
             (b'0', intermediates) => {
                 configure_charset!(StandardCharset::SpecialCharacterAndLineDrawing, intermediates)
             },
