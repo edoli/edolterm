@@ -104,6 +104,8 @@
   "hold_ctrl_and_scroll_up_to_increase_the_current_tab_s_font_size_or_dow": "Hold Ctrl and scroll up to increase the current tab's font size, or down to decrease it.",
   "detect_urls_automatically": "Detect URLs automatically",
   "detect_plain_urls_and_osc_8_links_hold_ctrl_to_underline_them_ctrl_cli": "Detect plain URLs and OSC 8 links. Hold Ctrl to underline them; Ctrl+click to open.",
+  "allow_osc52": "Allow clipboard writes via OSC 52",
+  "allow_osc52_description": "Local apps and remote apps over SSH can overwrite your clipboard. Clipboard reads via OSC 52 stay blocked.",
   "confirm_when_closing_a_window": "Confirm when closing a window",
   "ask_before_closing_a_window_with_open_sessions": "Ask before closing a window with open sessions.",
   "restore_session": "Restore session",

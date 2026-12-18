@@ -64,7 +64,7 @@ impl Default for Settings {
             color_scheme: crate::config::color_schemes::DEFAULT_SCHEME.into(),
             confirm_close: true,
             restore_session: true,
-            allow_osc52: false,
+            allow_osc52: true,
             windowing_behavior: WindowingBehavior::CurrentDesktop,
             profiles: Vec::new(),
             discovered_profiles: Vec::new(),
@@ -318,9 +318,11 @@ mod tests {
         let legacy: Settings = toml::from_str("font_size = 14.0").unwrap();
         assert!(legacy.ctrl_scroll_zoom);
         assert!(legacy.detect_urls);
+        assert!(legacy.allow_osc52);
         let settings = Settings {
             ctrl_scroll_zoom: false,
             detect_urls: false,
+            allow_osc52: false,
             ..Settings::default()
         };
         let parsed: Settings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();

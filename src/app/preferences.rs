@@ -690,6 +690,24 @@ impl TerminalApp {
                     ),
                 ))
                 .child(setting(
+                    crate::i18n::tr("allow_osc52"),
+                    crate::i18n::tr("allow_osc52_description"),
+                    theme,
+                    self.draft.allow_osc52 != self.settings.allow_osc52,
+                    div().flex().justify_end().child(
+                        toggle(
+                            "allow-osc52",
+                            crate::i18n::tr("allow_osc52"),
+                            self.draft.allow_osc52,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.draft.allow_osc52 = !this.draft.allow_osc52;
+                            cx.notify();
+                        })),
+                    ),
+                ))
+                .child(setting(
                     crate::i18n::tr("confirm_when_closing_a_window"),
                     crate::i18n::tr("ask_before_closing_a_window_with_open_sessions"),
                     theme,

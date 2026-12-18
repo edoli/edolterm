@@ -104,6 +104,8 @@
   "hold_ctrl_and_scroll_up_to_increase_the_current_tab_s_font_size_or_dow": "Ctrl을 누른 채 위로 스크롤하면 현재 탭의 글꼴을 확대하고, 아래로 스크롤하면 축소합니다.",
   "detect_urls_automatically": "URL 자동 감지",
   "detect_plain_urls_and_osc_8_links_hold_ctrl_to_underline_them_ctrl_cli": "일반 URL과 OSC 8 링크를 감지합니다. Ctrl을 누르면 밑줄로 표시하고, Ctrl+클릭으로 엽니다.",
+  "allow_osc52": "OSC 52 클립보드 쓰기 허용",
+  "allow_osc52_description": "로컬 앱과 SSH로 접속한 원격 앱이 클립보드 내용을 덮어쓸 수 있습니다. OSC 52를 통한 읽기는 항상 차단합니다.",
   "confirm_when_closing_a_window": "창을 닫을 때 확인",
   "ask_before_closing_a_window_with_open_sessions": "열린 세션이 있으면 창을 닫기 전에 확인합니다.",
   "restore_session": "세션 복원",

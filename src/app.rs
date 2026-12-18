@@ -749,7 +749,6 @@ impl TerminalApp {
         self.draft = Settings {
             profiles: self.draft.profiles.clone(),
             discovered_profiles: self.draft.discovered_profiles.clone(),
-            allow_osc52: self.draft.allow_osc52,
             ..Settings::default()
         };
         self.preferences = None;

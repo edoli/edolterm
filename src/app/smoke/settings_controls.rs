@@ -158,6 +158,7 @@ pub(super) async fn run(
         root.update(cx, |app, _| {
             app.draft.ctrl_scroll_zoom = false;
             app.draft.detect_urls = false;
+            app.draft.allow_osc52 = false;
         });
         root.update(cx, |app, cx| app.save_settings(cx));
         let saved = Settings::load(&root.read(cx).dir)?;
@@ -173,7 +174,7 @@ pub(super) async fn run(
             "numeric settings did not persist"
         );
         ensure!(
-            !saved.ctrl_scroll_zoom && !saved.detect_urls,
+            !saved.ctrl_scroll_zoom && !saved.detect_urls && !saved.allow_osc52,
             "interaction settings did not persist"
         );
         ensure!(
@@ -182,7 +183,8 @@ pub(super) async fn run(
                 .iter()
                 .filter_map(|tab| tab.terminal.as_ref())
                 .all(|terminal| !terminal.read(cx).settings.ctrl_scroll_zoom
-                    && !terminal.read(cx).settings.detect_urls),
+                    && !terminal.read(cx).settings.detect_urls
+                    && !terminal.read(cx).settings.allow_osc52),
             "interaction settings did not apply to existing terminals"
         );
         ensure!(
@@ -819,6 +821,7 @@ fn pages_and_actions(root: &Entity<TerminalApp>, window: &mut Window, cx: &mut A
         app.draft.confirm_close = !original.confirm_close;
         app.draft.ctrl_scroll_zoom = !original.ctrl_scroll_zoom;
         app.draft.detect_urls = !original.detect_urls;
+        app.draft.allow_osc52 = !original.allow_osc52;
         app.set_shortcut_keys("newTab", Some(vec!["ctrl-y".into()]), cx);
     });
     for (page, name) in [
@@ -882,6 +885,7 @@ fn pages_and_actions(root: &Entity<TerminalApp>, window: &mut Window, cx: &mut A
     );
 
     root.update(cx, |app, cx| {
+        app.draft.allow_osc52 = false;
         app.set_shortcut_keys("newTab", Some(vec!["ctrl-y".into()]), cx);
         app.status = None;
     });
@@ -898,7 +902,6 @@ fn pages_and_actions(root: &Entity<TerminalApp>, window: &mut Window, cx: &mut A
     let defaults = Settings {
         profiles: original.profiles.clone(),
         discovered_profiles: original.discovered_profiles.clone(),
-        allow_osc52: original.allow_osc52,
         ..Settings::default()
     };
     ensure!(

@@ -312,6 +312,39 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    fn osc52_writes_follow_settings_and_reads_stay_blocked() {
+        use alacritty_terminal::vte::ansi::Processor;
+
+        let (tx, rx) = async_channel::unbounded();
+        let proxy = EventProxy {
+            tx,
+            pending: Arc::new(AtomicBool::new(false)),
+        };
+        let mut settings = Settings::default();
+        let mut terminal = Term::new(term_config(&settings), &GridSize::default(), proxy);
+        let mut parser: Processor = Processor::new();
+        let mut check = |terminal: &mut Terminal, expected: Option<&str>| {
+            parser.advance(terminal, b"\x1b]52;c;Q09QWV9NRQ==\x07\x1b]52;c;?\x07");
+            let mut copied = None;
+            while let Ok(event) = rx.try_recv() {
+                match event {
+                    Event::ClipboardStore(_, text) => copied = Some(text),
+                    Event::ClipboardLoad(..) => panic!("unexpected OSC 52 clipboard read"),
+                    _ => {}
+                }
+            }
+            assert_eq!(copied.as_deref(), expected);
+        };
+        check(&mut terminal, Some("COPY_ME"));
+        settings.allow_osc52 = false;
+        terminal.set_options(term_config(&settings));
+        check(&mut terminal, None);
+        settings.allow_osc52 = true;
+        terminal.set_options(term_config(&settings));
+        check(&mut terminal, Some("COPY_ME"));
+    }
+
+    #[test]
     fn reports_win32_input_mode_from_the_terminal_state() {
         use alacritty_terminal::vte::ansi::Processor;
 
